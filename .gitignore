@@ -229,3 +229,6 @@ __marimo__/
 data/
 findings*.json
 nnUNet_*/
+
+# Step 3+ outputs (will hold patient-derived findings from Step 4)
+outputs/
