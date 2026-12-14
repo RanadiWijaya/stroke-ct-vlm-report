@@ -225,3 +225,150 @@ def test_v2_payload_has_no_caveat_or_spacing_when_lesions_exist():
     payload = build_prompt_v2(BOTH)
     assert 'disingkirkan' not in payload and 'spacing' not in payload and '15.44' in payload
     assert 'disingkirkan' in build_prompt_v2(NO_LESION)
+
+
+# ---------------------------------------------------------------------------
+# Step 4b-prep. Part A: count, multiplicity and unit rules. Narratives are real slot_impression outputs from
+# the Step 4a run (outputs/step4a/step4a_summaries.jsonl) that checker v2 shipped unflagged.
+
+from hallucination import slot_contract_violations
+
+MULTI = _findings(_lesion('iskemik', 'kanan', 15.68, (14, 17)), _lesion('iskemik', 'kiri', 12.64, (7, 13)),
+                  _lesion('iskemik', 'kanan', 7.94, (5, 7)))
+
+
+def _with_impression(findings, impression):
+    return slot_summary(findings, lambda sys_prompt, user: '{"kesan": "' + impression + '"}')
+
+
+def test_tunggal_multipel_must_match_lesion_count():
+    s = _with_impression(BILATERAL, 'Terdapat 2 lesi hemoragik, salah satunya tunggal dan lainnya multipel.')
+    errors = check(s, BILATERAL)['errors']
+    assert ('multiplicity_mismatch', ('hemoragik', 'tunggal', 2)) in errors
+    assert not any(k == 'count_mismatch' for k, _ in errors)          # "2 lesi hemoragik" itself is right
+    assert not check(_with_impression(BILATERAL, 'Tampak lesi hemoragik multipel.'), BILATERAL)['hallucinated']
+    single = _findings(_lesion('hemoragik', 'kiri', 3.0, (4, 6), 3.1))
+    assert 'multiplicity_mismatch' in _kinds(_with_impression(single, 'Tampak lesi hemoragik multipel.'), single)
+    assert not check(_with_impression(BOTH, 'Terdapat lesi iskemik tunggal dan hemoragik tunggal.'), BOTH)['hallucinated']
+
+
+def test_lesion_count_words_and_digits():
+    s = _with_impression(MULTI, 'Terdapat 3 lesi iskemik, di antaranya 2 lesi tunggal dan 1 lesi multipel.')
+    kinds = _kinds(s, MULTI)
+    assert {'count_mismatch', 'multiplicity_mismatch'} <= kinds
+    assert 'count_mismatch' in _kinds(_with_impression(MULTI, 'Terdapat dua lesi iskemik.'), MULTI)
+    assert 'count_mismatch' in _kinds(_with_impression(BOTH, 'Terdapat 2 lesi, 2 iskemik dan 1 hemoragik.'), BOTH)
+    for ok in ('Terdapat tiga lesi iskemik.', 'Terdapat 3 lesi, 2 lesi di sisi kanan.'):
+        assert not check(_with_impression(MULTI, ok), MULTI)['hallucinated'], ok
+    assert not check(_with_impression(BOTH, 'Terdapat 2 lesi, 1 iskemik dan 1 hemoragik.'), BOTH)['hallucinated']
+    assert 'count_mismatch' in _kinds(_with_impression(BOTH, 'Terdapat 3 lesi.'), BOTH)
+
+
+def test_bilateral_word_needs_both_sides_of_that_class():
+    assert not check(_with_impression(BILATERAL, 'Tampak lesi hemoragik bilateral.'), BILATERAL)['hallucinated']
+    assert ('side_contradiction', ('hemoragik', 'bilateral')) in \
+        check(_with_impression(BOTH, 'Tampak lesi hemoragik bilateral.'), BOTH)['errors']
+
+
+def test_number_with_wrong_unit_is_general():
+    # real output: slice ranges written as ml
+    s = _with_impression(MULTI, 'Terdapat 3 lesi iskemik, di antaranya 14 sampai 17 ml pada sisi kanan.')
+    assert ('unit_mismatch', ((14, 17), 'ml', 'range')) in check(s, MULTI)['errors']
+    # same error with a dash and cc, on a range that is NOT a lesion range (no luck from angka_tak_didukung)
+    s = _with_impression(MULTI, 'Lesi iskemik multipel, 3-9 cc.')
+    assert ('unit_mismatch', ((3, 9), 'cc', 'range')) in check(s, MULTI)['errors']
+    # a single slice index written as a volume, and a volume written in mm
+    s = _with_impression(MULTI, 'Lesi iskemik multipel, terbesar sampai irisan 17 ml.')
+    assert ('unit_mismatch', (17.0, 'ml', 'slice')) in check(s, MULTI)['errors']
+    s = _with_impression(MULTI, 'Lesi iskemik multipel, terbesar 15.68 mm.')
+    assert ('unit_mismatch', (15.68, 'mm', 'volume')) in check(s, MULTI)['errors']
+    assert not check(template_summary(MULTI), MULTI)['hallucinated']
+
+
+def test_slot_contract_reports_numbers_and_sides_in_impression():
+    assert slot_contract_violations('Tampak lesi iskemik multipel.') == []
+    v = slot_contract_violations('Lesi tunggal hemoragik kanan dengan volume 3.38 ml.')
+    assert ('slot_number', '3.38') in v and ('slot_side', 'kanan') in v
+    assert slot_contract_violations(None) == []
+
+
+# ---------------------------------------------------------------------------
+# Step 4b-prep. Part B: NIfTI loading, RAS reorientation, real-mask messiness.
+
+import tempfile
+import nibabel as nib
+from findings import load_mask_ras, extract_findings_with_qc
+
+
+def _save(array, affine, folder, name):
+    path = os.path.join(folder, name)
+    nib.save(nib.Nifti1Image(array, affine), path)
+    return path
+
+
+def test_side_follows_affine_not_array_index():
+    array = np.zeros((40, 30, 10), np.uint8)
+    array[30:36, 10:16, 4:7] = 2            # lesion at HIGH array x index
+    with tempfile.TemporaryDirectory() as folder:
+        ras = load_mask_ras(_save(array, np.diag([0.5, 0.5, 5.0, 1.0]), folder, 'ras.nii.gz'))
+        las = load_mask_ras(_save(array, np.diag([-0.5, 0.5, 5.0, 1.0]), folder, 'las.nii.gz'))
+    assert ras['original_axcodes'] == 'RAS' and las['original_axcodes'] == 'LAS'
+    # RAS on disk: high x = patient right. LAS on disk: high x = patient left.
+    side_ras = extract_findings(ras['mask'], ras['spacing_mm'], x_increases_toward='right')['lesions'][0]['side']
+    side_las = extract_findings(las['mask'], las['spacing_mm'], x_increases_toward='right')['lesions'][0]['side']
+    assert (side_ras, side_las) == ('kanan', 'kiri')
+    # the old call ignored the affine and gave the same side for both files: that was the bug
+    assert extract_findings(array, (0.5, 0.5, 5.0))['lesions'][0]['side'] == 'kiri'
+
+
+def test_spacing_from_header_follows_axis_permutation():
+    array = np.zeros((10, 40, 30), np.uint8)        # stored as (S, A, R): slice axis first
+    array[3:6, 5:9, 20:26] = 1
+    affine = np.array([[0, 0, 0.45, 0], [0, 0.45, 0, 0], [5.0, 0, 0, 0], [0, 0, 0, 1]])
+    with tempfile.TemporaryDirectory() as folder:
+        loaded = load_mask_ras(_save(array, affine, folder, 'sar.nii.gz'))
+    assert loaded['mask'].shape == (30, 40, 10)
+    assert np.allclose(loaded['spacing_mm'], (0.45, 0.45, 5.0))
+    f = extract_findings(loaded['mask'], loaded['spacing_mm'], x_increases_toward='right')
+    assert f['lesions'][0]['slice_range'] == [3, 5] and f['lesions'][0]['side'] == 'kanan'
+    assert abs(f['lesions'][0]['volume_ml'] - 3 * 4 * 6 * 0.45 * 0.45 * 5.0 / 1000) < 0.01
+
+
+def test_float_and_4d_masks_and_unexpected_labels():
+    array = np.zeros((20, 20, 6, 1), np.float32)
+    array[2:8, 2:8, 1:4, 0] = 0.9999        # interpolated label 1
+    array[15, 15, 5, 0] = 3                 # label outside the 0/1/2 convention
+    with tempfile.TemporaryDirectory() as folder:
+        loaded = load_mask_ras(_save(array, np.diag([1.0, 1.0, 5.0, 1.0]), folder, 'f.nii.gz'))
+    f, qc = extract_findings_with_qc(loaded['mask'], loaded['spacing_mm'], 'right')
+    assert f['detected_classes'] == ['iskemik'] and qc['unexpected_labels'] == [3]
+
+
+def test_min_size_filter_connectivity_and_empty_mask():
+    mask = np.zeros((40, 40, 10), np.uint8)
+    mask[5:15, 5:15, 2:4] = 2
+    mask[15:25, 15:25, 4:6] = 2             # touches the first block only along an edge
+    mask[35, 35, 8] = 1                     # 1-voxel speckle, 0.0025 ml at 0.5 x 0.5 x 10 mm
+    f6, qc6 = extract_findings_with_qc(mask, (0.5, 0.5, 10.0), connectivity=1)
+    f26, qc26 = extract_findings_with_qc(mask, (0.5, 0.5, 10.0), connectivity=3)
+    assert len(f6['lesions']) == 2 and len(f26['lesions']) == 1
+    assert qc26['dropped_components'] == 1 and f26['detected_classes'] == ['hemoragik']
+    f0, qc0 = extract_findings_with_qc(mask, (0.5, 0.5, 10.0), connectivity=3, min_component_ml=0.0)
+    assert 'iskemik' in f0['detected_classes'] and qc0['dropped_components'] == 0
+    empty, qc_empty = extract_findings_with_qc(np.zeros((8, 8, 4), np.uint8), (1, 1, 5), connectivity=3)
+    assert empty['lesions'] == [] and qc_empty['dropped_components'] == 0
+    assert not check(template_summary(empty), empty)['hallucinated']
+
+
+def test_deterministic_impression_passes_checker():
+    from summarize import deterministic_summary, template_impression
+    midline = _findings(_lesion('hemoragik', 'garis tengah', 4.5, (2, 4), 4.0), _lesion('iskemik', 'kiri', 1.25, (6, 6)))
+    for f in (BOTH, BILATERAL, MULTI, NO_LESION, midline):
+        assert not check(deterministic_summary(f), f)['hallucinated'], deterministic_summary(f)['narrative']
+    assert template_impression(BILATERAL) == 'Lesi hemoragik multipel bilateral (2 lesi).'
+
+
+def test_coincidental_slice_number_is_not_called_a_unit_error():
+    s = _with_impression(MULTI, 'Lesi iskemik multipel, volume 5 ml.')       # 5 is a slice index of a lesion
+    errors = check(s, MULTI)['errors']
+    assert ('angka_tak_didukung', 5.0) in errors and not any(k == 'unit_mismatch' for k, _ in errors)

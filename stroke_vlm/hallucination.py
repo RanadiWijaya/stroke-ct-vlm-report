@@ -17,6 +17,13 @@ Jenis error yang dilaporkan (kind, detail):
 - peringatan_hilang  : tanpa lesi tetapi kalimat peringatan wajib tidak ada
 - kata_terlarang     : diagnosis/terapi/penyebab yang tidak boleh ditulis
 - parse_error        : keluaran VLM tidak bisa diurai menjadi ringkasan yang valid (dihitung gagal)
+- count_mismatch     : jumlah lesi tertulis ("2 lesi", "tiga lesi iskemik", "1 hemoragik") tidak sama dengan temuan
+- multiplicity_mismatch: "tunggal/soliter" untuk kelas dengan != 1 lesi, atau "multipel/multifokal" untuk kelas dengan < 2 lesi
+- unit_mismatch      : angka dengan satuan yang salah: rentang irisan ditulis dengan ml/cc ("14 sampai 17 ml"),
+                       volume ditulis dengan mm, atau angka ml yang sebenarnya nomor irisan
+
+Di luar check(): slot_contract_violations(impression) melaporkan angka dan kata sisi di kalimat kesan slot_summary,
+yang menurut kontrak slot tidak boleh ada (angka dan sisi hanya ditulis oleh template).
 """
 import re
 
@@ -41,19 +48,43 @@ SIDE_TERMS = {'kiri': 'kiri', 'kanan': 'kanan', 'sinistra': 'kiri', 'dekstra': '
 NEGATION = re.compile(r'\b(tidak|tanpa|bukan|negatif)\b', re.IGNORECASE)
 VOLUME_NUMBER = re.compile(r'(\d+(?:[.,]\d+)?)\s*(?:ml|cc|mililiter)\b', re.IGNORECASE)
 MM_NUMBER = re.compile(r'(\d+(?:[.,]\d+)?)\s*mm\b', re.IGNORECASE)
-SLICE_RANGE = re.compile(r'(?<![\d.,])(\d+)\s*(?:-|–|sampai|hingga|s/d)\s*(\d+)(?![.,]?\d)(\s*mm\b)?', re.IGNORECASE)
+SLICE_RANGE = re.compile(r'(?<![\d.,])(\d+)\s*(?:-|–|sampai|hingga|s/d)\s*(\d+)(?![.,]?\d)(\s*(?:mm|ml|cc|mililiter)\b)?',
+                         re.IGNORECASE)
 # Batas klausa: titik/titik koma/koma bukan pemisah desimal, kata sambung, atau baris baru.
 CLAUSE_SPLIT = re.compile(r'(?<!\d)[.;,](?!\d)|\n|\b(?:dan|serta)\b', re.IGNORECASE)
 # Sentence-level segments used to bind one lesion's class, side and volume together.
 SENTENCE_SPLIT = re.compile(r'\n|;|(?<!\d)\.|\.(?=\s|$)')
 
 
+# Lesion counts and multiplicity words.
+COUNT_WORDS = {'satu': 1, 'dua': 2, 'tiga': 3, 'empat': 4, 'lima': 5, 'enam': 6, 'tujuh': 7, 'delapan': 8,
+               'sembilan': 9, 'sepuluh': 10}
+_COUNT_TOKEN = r'(?<![\d.,])(\d+|' + '|'.join(COUNT_WORDS) + r')(?![.,]?\d)'
+SINGLE_TERMS = ['tunggal', 'soliter', 'solitary', 'single']
+MULTIPLE_TERMS = ['multipel', 'multiple', 'multifokal', 'multifocal', 'majemuk']
 def _term_pattern(terms):
     return re.compile(r'\b(' + '|'.join(map(re.escape, terms)) + r')\b', re.IGNORECASE)
 
 
 CLASS_PATTERNS = {cls: _term_pattern(terms) for cls, terms in CLASS_TERMS.items()}
 SIDE_PATTERN = _term_pattern(SIDE_TERMS)
+_ALL_CLASS_TERMS = '|'.join(re.escape(t) for terms in CLASS_TERMS.values() for t in terms)
+# "3 lesi", "dua buah lesi iskemik", "3 lesi hemoragik"
+COUNT_LESION = re.compile(r'\b' + _COUNT_TOKEN + r'\s+(?:buah\s+)?lesi\b(?:\s+(' + _ALL_CLASS_TERMS + r')\b)?',
+                          re.IGNORECASE)
+# "1 iskemik dan 1 hemoragik"
+COUNT_CLASS = re.compile(r'\b' + _COUNT_TOKEN + r'\s+(' + _ALL_CLASS_TERMS + r')\b', re.IGNORECASE)
+MULTIPLICITY_PATTERN = _term_pattern(SINGLE_TERMS + MULTIPLE_TERMS)
+SLICE_WORDS = re.compile(r'\b(irisan|slice|potongan)\b', re.IGNORECASE)
+ANY_NUMBER = re.compile(r'\d+(?:[.,]\d+)?')
+
+
+def _class_of_term(term):
+    return next(cls for cls, terms in CLASS_TERMS.items() if term.lower() in terms)
+
+
+def _count_value(token):
+    return int(token) if token.isdigit() else COUNT_WORDS[token.lower()]
 
 
 def _class_mentions(clause):
@@ -161,11 +192,29 @@ def check(summary, findings):
         range_spans.append((m.start(), m.end()))
         if (int(m.group(1)), int(m.group(2))) not in lesion_ranges:
             errors.append(('slice_unsupported', (int(m.group(1)), int(m.group(2)))))
-        if m.group(3):
+        unit = m.group(3).strip().lower() if m.group(3) else None
+        if unit == 'mm':
             errors.append(('slice_unit', (int(m.group(1)), int(m.group(2)))))
+        elif unit:
+            errors.append(('unit_mismatch', ((int(m.group(1)), int(m.group(2))), unit, 'range')))
+    slice_indices = {i for rng in lesion_ranges for i in rng}
     for m in MM_NUMBER.finditer(text):
         if not any(a <= m.start() < b for a, b in range_spans):
-            errors.append(('angka_tak_didukung', (float(m.group(1).replace(',', '.')), 'mm')))
+            value = m.group(1)
+            errors.append(('angka_tak_didukung', (float(value.replace(',', '.')), 'mm')))
+            if any(_value_matches(value, x) for x in allowed_nums):
+                errors.append(('unit_mismatch', (float(value.replace(',', '.')), 'mm', 'volume')))
+    # A whole ml number that is a slice index of a lesion, in a sentence that talks about slices ("irisan 17 ml").
+    # The sentence condition keeps a coincidence ("volume 5 ml" when a lesion ends on slice 5) out of this kind;
+    # such a number is still angka_tak_didukung.
+    for m in VOLUME_NUMBER.finditer(text):
+        value = m.group(1)
+        inside_range = any(a <= m.start() < b for a, b in range_spans)
+        seg_start, seg_end = next((a, b) for a, b in _segments(text) if a <= m.start() <= b)
+        talks_about_slices = SLICE_WORDS.search(text[seg_start:seg_end]) is not None
+        if not inside_range and talks_about_slices and '.' not in value and ',' not in value \
+                and int(value) in slice_indices and not any(_value_matches(value, x) for x in allowed_nums):
+            errors.append(('unit_mismatch', (float(value), 'ml', 'slice')))
 
     # Kalimat peringatan ("... tidak dapat disingkirkan ...") tidak dihitung sebagai penyebutan kelas.
     clauses = [c for c in CLAUSE_SPLIT.split(text) if c and c.strip() and CAVEAT_KEY not in c.lower()]
@@ -213,6 +262,42 @@ def check(summary, findings):
             if not supported:
                 errors.append(('side_contradiction', (cls, side)))
 
+    # 5b) jumlah lesi dan tunggal/multipel harus cocok dengan temuan.
+    #     Jumlah terikat kelas ("3 lesi iskemik", "1 hemoragik") dibandingkan dengan jumlah lesi kelas itu.
+    #     Jumlah tanpa kelas ("2 lesi") harus sama dengan total, atau dengan jumlah lesi suatu kelas/sisi
+    #     yang disebut di kalimat yang sama ("2 lesi di sisi kiri").
+    class_counts = {cls: sum(l['class'] == cls for l in ls) for cls in CLASS_TERMS}
+    side_counts = {sd: sum(l['side'] == sd for l in ls) for sd in set(SIDE_TERMS.values())}
+    for seg_start, seg_end in _segments(text):
+        segment = text[seg_start:seg_end]
+        if CAVEAT_KEY in segment.lower():
+            continue
+        bound_spans = []
+        for pattern in (COUNT_LESION, COUNT_CLASS):
+            for m in pattern.finditer(segment):
+                if any(a <= m.start() < b for a, b in bound_spans):
+                    continue
+                bound_spans.append((m.start(), m.end()))
+                written = _count_value(m.group(1))
+                if m.group(2):
+                    cls = _class_of_term(m.group(2))
+                    if written != class_counts[cls]:
+                        errors.append(('count_mismatch', (cls, written, class_counts[cls])))
+                else:
+                    allowed = {len(ls)}
+                    allowed.update(class_counts[c] for c, pat in CLASS_PATTERNS.items() if pat.search(segment))
+                    allowed.update(side_counts[SIDE_TERMS[s.group(1).lower()]] for s in SIDE_PATTERN.finditer(segment))
+                    if written not in allowed:
+                        errors.append(('count_mismatch', (None, written, len(ls))))
+        classes_here = [(c.start(), c.end(), cls) for cls, pat in CLASS_PATTERNS.items() for c in pat.finditer(segment)
+                        if not NEGATION.search(segment[:c.start()])]
+        for m in MULTIPLICITY_PATTERN.finditer(segment):
+            cls = _nearest(classes_here, m.start(), m.end())
+            count = class_counts[cls] if cls else len(ls)
+            single = m.group(1).lower() in SINGLE_TERMS
+            if (single and count != 1) or (not single and count < 2):
+                errors.append(('multiplicity_mismatch', (cls, m.group(1).lower(), count)))
+
     # 6) peringatan hanya dan wajib bila tanpa lesi; kebocoran prompt; kata terlarang
     if not ls and not has_caveat:
         errors.append(('peringatan_hilang', None))
@@ -227,6 +312,17 @@ def check(summary, findings):
 
     n_claims = len(claims) + len(numbers)
     return {'errors': errors, 'hallucinated': bool(errors), 'n_claims': n_claims}
+
+
+def slot_contract_violations(impression):
+    """Kontrak slot_summary: kalimat kesan tidak boleh memuat angka atau sisi (template sudah menulisnya).
+    Dilaporkan terpisah dari check(): angka yang benar di kesan bukan halusinasi, tetapi melanggar kontrak dan
+    hanya aman sejauh checker bisa membacanya (angka yang dieja dengan kata tidak terbaca)."""
+    if not isinstance(impression, str):
+        return []
+    out = [('slot_number', m.group(0)) for m in ANY_NUMBER.finditer(impression)]
+    out += [('slot_side', SIDE_TERMS[m.group(1).lower()]) for m in SIDE_PATTERN.finditer(impression)]
+    return out
 
 
 def rate(pairs):

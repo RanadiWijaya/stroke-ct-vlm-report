@@ -122,3 +122,35 @@ def slot_summary(findings, generate):
     if claims:
         narrative += ' ' + DISCLAIMER
     return {'narrative': narrative, 'claims': claims, 'impression': impression.strip()}
+
+
+def template_impression(findings):
+    """Deterministic impression with everything the Step 4a VLM impression ever said correctly: class, single vs
+    multiple, lesion count and laterality. Used to test whether the VLM sentence adds information."""
+    ls = findings['lesions']
+    if not ls:
+        return 'Tidak tampak lesi pada segmentasi.'
+    parts = []
+    for cls in ('iskemik', 'hemoragik'):
+        own = [l for l in ls if l['class'] == cls]
+        if not own:
+            continue
+        sides = {l['side'] for l in own}
+        if {'kiri', 'kanan'} <= sides:
+            where = 'bilateral'
+        else:
+            where = 'sisi ' + ' dan '.join(sorted(sides))
+        if len(own) == 1:
+            parts.append(f'lesi {cls} tunggal {where}')
+        else:
+            parts.append(f'lesi {cls} multipel {where} ({len(own)} lesi)')
+    return ('; '.join(parts) + '.').capitalize()
+
+
+def deterministic_summary(findings):
+    """Template body + template_impression. No model, same layout as slot_summary."""
+    body, claims = _template_body(findings)
+    if not claims:
+        return {'narrative': body, 'claims': []}
+    return {'narrative': body + ' Kesan: ' + template_impression(findings) + ' ' + DISCLAIMER, 'claims': claims,
+            'impression': template_impression(findings)}
