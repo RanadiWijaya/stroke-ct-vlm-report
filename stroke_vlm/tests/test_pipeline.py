@@ -37,6 +37,50 @@ def test_no_lesion_needs_caveat():
     assert rate([(template_summary(f), f)])[0] == 0.0
 
 
+def _kinds(summary, findings):
+    return {e[0] for e in check(summary, findings)['errors']}
+
+
+def test_omitted_hemorrhage_is_flagged():
+    f = extract_findings(make_mask(), (0.5, 0.5, 5.0))
+    isch = [l for l in f['lesions'] if l['class'] == 'iskemik'][0]
+    s = {'narrative': f"Terdeteksi: iskemik sisi kanan, volume {isch['volume_ml']} ml.",
+         'claims': [{'class': 'iskemik', 'side': 'kanan', 'volume_ml': isch['volume_ml']}]}
+    r = check(s, f)
+    assert r['hallucinated'] and ('omission', 'hemoragik') in r['errors']
+    # hanya disebut dalam bentuk negasi tetap dihitung terlewat
+    s['narrative'] += ' Tidak tampak perdarahan.'
+    assert ('omission', 'hemoragik') in check(s, f)['errors']
+
+
+def test_uppercase_ml_is_checked():
+    f = extract_findings(make_mask(), (0.5, 0.5, 5.0))
+    s = template_summary(f)
+    s['narrative'] = s['narrative'].replace(' ml', ' mL')
+    assert not check(s, f)['hallucinated']
+    s['narrative'] += ' Volume total 35 mL.'
+    assert ('angka_tak_didukung', 35.0) in check(s, f)['errors']
+
+
+def test_wrong_side_only_in_narrative():
+    f = extract_findings(make_mask(), (0.5, 0.5, 5.0))
+    s = template_summary(f)                      # klaim terstruktur tetap benar
+    assert 'hemoragik sisi kiri' in s['narrative']
+    s['narrative'] = s['narrative'].replace('hemoragik sisi kiri', 'hemoragik sisi kanan')
+    r = check(s, f)
+    assert ('side_contradiction', ('hemoragik', 'kanan')) in r['errors']
+    assert not any(k == 'klaim_tak_didukung' for k, _ in r['errors'])
+
+
+def test_unparseable_summary_is_failure():
+    f = extract_findings(make_mask(), (0.5, 0.5, 5.0))
+    s = vlm_summary(f, lambda sys_prompt, user: 'maaf, saya tidak bisa membuat JSON')
+    assert s.get('parse_error') and 'parse_error' in _kinds(s, f)
+    assert rate([(s, f)])[0] == 1.0
+    assert 'parse_error' in _kinds(['bukan', 'dict'], f)
+    assert 'parse_error' in _kinds({'claims': []}, f)
+
+
 if __name__ == '__main__':
     for n, fn in list(globals().items()):
         if n.startswith('test_'):
