@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+*.nii
+*.nii.gz
+*.npz
+*.pth
+*.safetensors
+data/
+findings*.json
+nnUNet_*/
