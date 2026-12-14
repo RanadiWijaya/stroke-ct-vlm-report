@@ -19,7 +19,7 @@ def _abc2(comp, spacing):
     xs, ys = np.where(comp[:, :, zi])
     a = (xs.max() - xs.min() + 1) * spacing[0]
     b = (ys.max() - ys.min() + 1) * spacing[1]
-    c = (np.where(z_area > 0)[0].ptp() + 1) * spacing[2]
+    c = (np.ptp(np.where(z_area > 0)[0]) + 1) * spacing[2]
     return float(a * b * c / 2 / 1000)  # mm^3 -> ml
 
 
