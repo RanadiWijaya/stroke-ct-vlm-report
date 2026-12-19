@@ -232,3 +232,8 @@ nnUNet_*/
 
 # Step 3+ outputs (will hold patient-derived findings from Step 4)
 outputs/
+
+# Step 7: detector weights and Ultralytics runs (AGPL weights, patient-derived training data)
+*.pt
+*.onnx
+runs/
