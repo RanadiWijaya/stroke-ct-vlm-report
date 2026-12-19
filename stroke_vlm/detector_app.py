@@ -170,6 +170,7 @@ def box_iou(box_a, box_b):
 
 # ------------------------------------------------------------------------------------------------ findings
 def link_lesions(detections):
+    # Origin: written for this project (union-find over boxes of one class on consecutive slices).
     """Group boxes of one class on consecutive slices (IoU >= 0.1) into 3D lesions (union-find)."""
     parent = list(range(len(detections)))
 
@@ -218,6 +219,7 @@ def build_findings(detections, loaded):
             length_a = max((row['x1'] - row['x0']) * pixel_x_mm for row in group)
             length_b = max((row['y1'] - row['y0']) * pixel_y_mm for row in group)
             length_c = (max(slices) - min(slices) + 1) * thickness_mm
+            # Origin: ABC/2 hematoma volume formula, Kothari et al., Stroke 27:1304-1305, 1996 (formula only)
             abc2_ml = round(length_a * length_b * length_c / 2 / 1000, 2)
         lesions.append({'class': CLASS_NAMES[class_index], 'volume_ml': round(float(volume_ml), 2), 'side': side,
                         'slice_range': [int(min(slices)), int(max(slices))], 'abc2_ml': abc2_ml,
